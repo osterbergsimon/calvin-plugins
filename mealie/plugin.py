@@ -7,7 +7,7 @@ module-level hooks — the host discovers this class and derives everything
 else from `metadata`.
 """
 
-from datetime import datetime, timedelta
+from datetime import date, datetime, timedelta
 from typing import Any
 
 import httpx
@@ -15,6 +15,85 @@ from loguru import logger
 
 from app.plugins.definitions import PluginMetadata
 from app.plugins.protocols import ServicePlugin
+
+# Mealie 1.x and later; the second path is the name it had before households.
+MEALPLAN_PATHS = ("/api/households/mealplans", "/api/groups/mealplans")
+# Mealie's order of meal types, for servers that don't send a position.
+MEAL_ORDER = ("breakfast", "lunch", "dinner", "side", "snack", "drink", "dessert")
+# The group slug of a default Mealie install, used when the user's can't be read.
+DEFAULT_GROUP_SLUG = "home"
+
+
+class MealieError(Exception):
+    """A failed Mealie request, worded for the wall and the settings form."""
+
+    def __init__(self, message: str, status: int | None = None):
+        super().__init__(message)
+        self.status = status
+
+
+def _clean_url(value: Any) -> str:
+    return str(value or "").strip().rstrip("/")
+
+
+async def _get_json(client: httpx.AsyncClient, path: str, **kwargs: Any) -> Any:
+    """GET a Mealie API path (relative to the client's base URL) as JSON."""
+    try:
+        response = await client.get(path, **kwargs)
+    except httpx.TimeoutException as e:
+        raise MealieError("Mealie took too long to answer — check the server.") from e
+    except (httpx.HTTPError, httpx.InvalidURL) as e:
+        logger.warning(f"[Mealie] Request to {path} failed: {type(e).__name__}: {e}")
+        raise MealieError("Can't connect to Mealie — check the server address.") from e
+
+    status = response.status_code
+    if status != 200:
+        logger.warning(f"[Mealie] {path} answered {status}")
+        if status == 401:
+            message = "Authentication failed — check the API token."
+        elif status == 403:
+            message = "The API token doesn't have permission to read this."
+        elif 300 <= status < 400:
+            message = "The server address redirects — use the address Mealie opens at."
+        elif status == 404:
+            message = "Mealie wasn't found there — check the server address."
+        else:
+            message = f"Mealie answered with HTTP {status}."
+        raise MealieError(message, status)
+    try:
+        return response.json()
+    except ValueError as e:
+        raise MealieError(
+            "That address didn't answer like Mealie — check the server address."
+        ) from e
+
+
+async def _get_meal_plan(client: httpx.AsyncClient, start: date, end: date) -> list[Any]:
+    """Every meal plan entry from start to end, both included."""
+    params = {
+        "start_date": start.isoformat(),
+        "end_date": end.isoformat(),
+        # Mealie pages at 50 entries by default; -1 asks for all of them.
+        "perPage": -1,
+    }
+    for path in MEALPLAN_PATHS:
+        try:
+            data = await _get_json(client, path, params=params)
+        except MealieError as e:
+            if e.status == 404:
+                continue
+            raise
+        entries = data.get("items") if isinstance(data, dict) else data
+        if not isinstance(entries, list):
+            raise MealieError("That address didn't answer like Mealie — check the server address.")
+        return entries
+    raise MealieError("Meal plan not found — check the server address and Mealie version.", 404)
+
+
+def _meal_rank(entry: dict[str, Any]) -> int:
+    meal = entry.get("entryType") or entry.get("type")
+    return MEAL_ORDER.index(meal) if meal in MEAL_ORDER else len(MEAL_ORDER)
+
 
 
 class MealieServicePlugin(ServicePlugin):
@@ -59,6 +138,8 @@ class MealieServicePlugin(ServicePlugin):
                     },
                 },
             },
+            # Unused: Mealie scopes the plan by the token's user and ignores a
+            # group parameter. Kept so saved instances stay valid.
             "group_id": {
                 "type": "string",
                 "label": "Group",
@@ -133,21 +214,18 @@ class MealieServicePlugin(ServicePlugin):
     def __init__(self, plugin_id: str, name: str, enabled: bool = True):
         super().__init__(plugin_id, name, enabled)
         self._client: httpx.AsyncClient | None = None
+        self._group_slug: str | None = None
 
     # Config accessors — values live in self.config (schema-normalized);
     # these apply the trims the wire format doesn't guarantee.
 
     @property
     def mealie_url(self) -> str:
-        return str(self.config.get("mealie_url") or "").rstrip("/")
+        return _clean_url(self.config.get("mealie_url"))
 
     @property
     def api_token(self) -> str:
         return str(self.config.get("api_token") or "").strip()
-
-    @property
-    def group_id(self) -> str | None:
-        return str(self.config.get("group_id") or "").strip() or None
 
     @property
     def days_ahead(self) -> int:
@@ -169,6 +247,7 @@ class MealieServicePlugin(ServicePlugin):
 
     async def cleanup(self) -> None:
         """Cleanup plugin resources."""
+        self._group_slug = None
         if self._client:
             await self._client.aclose()
             self._client = None
@@ -176,6 +255,7 @@ class MealieServicePlugin(ServicePlugin):
     async def configure(self, config: dict[str, Any]) -> None:
         """Apply configuration; drop the client so it's rebuilt with new auth."""
         await super().configure(config)
+        self._group_slug = None
         if self._client:
             await self._client.aclose()
             self._client = None
@@ -203,10 +283,12 @@ class MealieServicePlugin(ServicePlugin):
 
         Args:
             start_date: Optional start date (YYYY-MM-DD), defaults to today
-            end_date: Optional end date (YYYY-MM-DD), defaults to today + days_ahead
+            end_date: Optional last date (YYYY-MM-DD), defaults to the last of
+                days_ahead days counted from the start date
 
         Returns:
             {"days": [{"title", "date", "meals": [{"type", "name", "url"}]}], ...}
+            plus "error" when the plan could not be read.
         """
         # Reload config from the database in case the API token was updated
         # after this instance was created.
@@ -215,166 +297,138 @@ class MealieServicePlugin(ServicePlugin):
         raw = await self._fetch_meal_plan(start_date=start_date, end_date=end_date)
         return self._shape_for_display(raw)
 
-    def _shape_for_display(self, raw: dict[str, Any] | list[Any]) -> dict[str, Any]:
-        """Group raw Mealie meal-plan entries into per-day cards."""
-        entries = raw.get("items", []) if isinstance(raw, dict) else raw
-        error = raw.get("error") if isinstance(raw, dict) else None
+    def _shape_for_display(self, raw: dict[str, Any]) -> dict[str, Any]:
+        """Group raw Mealie meal-plan entries into per-day cards.
 
+        The card-grid renderer draws only `days`, so an error and an empty plan
+        each become a card of their own.
+        """
         by_date: dict[str, list[dict[str, Any]]] = {}
-        for entry in entries or []:
-            date = str(entry.get("date") or "")
-            recipe = entry.get("recipe") or {}
-            name = recipe.get("name") or entry.get("title") or entry.get("name") or ""
-            if not name:
-                continue
-            slug = recipe.get("slug")
-            by_date.setdefault(date, []).append(
-                {
-                    "type": str(entry.get("entryType") or entry.get("type") or "meal"),
-                    "name": name,
-                    "url": f"{self.mealie_url}/g/home/r/{slug}" if slug else None,
-                }
-            )
+        for entry in raw.get("items") or []:
+            if isinstance(entry, dict) and entry.get("date"):
+                by_date.setdefault(str(entry["date"]), []).append(entry)
 
+        group = self._group_slug or DEFAULT_GROUP_SLUG
         days = []
-        for date in sorted(by_date):
-            days.append(
-                {
-                    "date": date,
-                    "title": self._day_title(date),
-                    "meals": by_date[date],
-                }
-            )
+        for day in sorted(by_date):
+            entries = by_date[day]
+            # Mealie sends its entries in the user's own order (`position`);
+            # older servers send none, so fall back to the order of the meals.
+            if not all("position" in entry for entry in entries):
+                entries = sorted(entries, key=_meal_rank)
+            meals = []
+            for entry in entries:
+                recipe = entry.get("recipe") or {}
+                name = recipe.get("name") or entry.get("title") or entry.get("name")
+                if not name:
+                    continue
+                slug = recipe.get("slug")
+                meals.append(
+                    {
+                        "type": str(entry.get("entryType") or entry.get("type") or "meal"),
+                        "name": name,
+                        "url": f"{self.mealie_url}/g/{group}/r/{slug}" if slug else None,
+                    }
+                )
+            if meals:
+                days.append({"date": day, "title": self._day_title(day), "meals": meals})
 
         shaped: dict[str, Any] = {"days": days}
+        error = raw.get("error")
         if error:
             shaped["error"] = error
-        if isinstance(raw, dict):
-            shaped["start_date"] = raw.get("start_date")
+            shaped["days"] = [
+                {
+                    "date": "",
+                    "title": "Meal plan unavailable",
+                    "meals": [{"type": "", "name": error, "url": None}],
+                }
+            ]
+        elif not days:
+            start = raw.get("start_date") or datetime.now().date().isoformat()
+            shaped["days"] = [{"date": start, "title": self._range_title(raw), "meals": []}]
+        if "start_date" in raw:
+            shaped["start_date"] = raw["start_date"]
             shaped["end_date"] = raw.get("end_date")
         return shaped
 
+    def _range_title(self, raw: dict[str, Any]) -> str:
+        """Title for the card that stands in for a range with nothing planned."""
+        try:
+            start = date.fromisoformat(raw["start_date"])
+            length = (date.fromisoformat(raw["end_date"]) - start).days + 1
+        except (KeyError, ValueError, TypeError):
+            start, length = datetime.now().date(), self.days_ahead
+        if length == 1:
+            return self._day_title(start.isoformat())
+        if start == datetime.now().date():
+            return f"Next {length} days"
+        return "Meal plan"
+
     @staticmethod
     def _day_title(date_string: str) -> str:
-        """Human title for a day card: Today / Tomorrow / weekday."""
+        """Human title for a day card: Today / Tomorrow / weekday (and date)."""
         try:
-            date = datetime.fromisoformat(date_string).date()
+            day = datetime.fromisoformat(date_string).date()
         except (ValueError, TypeError):
             return date_string
-        today = datetime.now().date()
-        if date == today:
+        ahead = (day - datetime.now().date()).days
+        if ahead == 0:
             return "Today"
-        if date == today + timedelta(days=1):
+        if ahead == 1:
             return "Tomorrow"
-        return date.strftime("%A")
+        if 1 < ahead < 7:
+            return day.strftime("%A")
+        # A bare weekday would name two different cards.
+        return f"{day:%A} {day.day} {day:%b}"
 
     async def _fetch_meal_plan(
         self, start_date: str | None = None, end_date: str | None = None
     ) -> dict[str, Any]:
         """
-        Fetch meal plan data from Mealie API.
-
-        Args:
-            start_date: Optional start date (YYYY-MM-DD), defaults to today
-            end_date: Optional end date (YYYY-MM-DD), defaults to today + days_ahead
+        Read the meal plan for the requested range.
 
         Returns:
-            Dictionary with meal plan data
+            {"items", "start_date", "end_date"}, with "error" if it failed.
         """
-        if not self._client:
-            await self.initialize()
 
+        def parse(value: str | None, default: date) -> date:
+            try:
+                return datetime.fromisoformat(value).date() if value else default
+            except (ValueError, TypeError):
+                return default
+
+        start = parse(start_date, datetime.now().date())
+        end = parse(end_date, start + timedelta(days=self.days_ahead - 1))
+        result: dict[str, Any] = {
+            "items": [],
+            "start_date": start.isoformat(),
+            "end_date": end.isoformat(),
+        }
         try:
-            # Calculate date range
-            if start_date:
-                try:
-                    today = datetime.fromisoformat(start_date).date()
-                except (ValueError, TypeError):
-                    today = datetime.now().date()
-            else:
-                today = datetime.now().date()
+            if not self._client:
+                await self.initialize()
+            result["items"] = await _get_meal_plan(self._client, start, end)
+            if any(isinstance(e, dict) and e.get("recipe") for e in result["items"]):
+                await self._load_group_slug()
+            logger.info(f"[Mealie] Fetched {len(result['items'])} meal plan entries")
+        except MealieError as e:
+            result["error"] = str(e)
+        except Exception:
+            logger.exception("[Mealie] Unexpected error fetching the meal plan")
+            result["error"] = "Something went wrong reading the meal plan — see the server log."
+        return result
 
-            if end_date:
-                try:
-                    week_end = datetime.fromisoformat(end_date).date()
-                except (ValueError, TypeError):
-                    week_end = today + timedelta(days=self.days_ahead)
-            else:
-                week_end = today + timedelta(days=self.days_ahead)
-
-            params = {
-                "start_date": today.isoformat(),
-                "end_date": week_end.isoformat(),
-            }
-            if self.group_id:
-                params["group_id"] = self.group_id
-
-            # Mealie API endpoints - based on Mealie docs, use /api/households/mealplans
-            endpoints_to_try = [
-                ("/api/households/mealplans", params),
-                # Try without group_id if it was specified
-                ("/api/households/mealplans", {k: v for k, v in params.items() if k != "group_id"}),
-                # Try alternative endpoints
-                ("/api/meal-plans", params),
-                ("/api/mealplan", params),
-            ]
-
-            for endpoint, endpoint_params in endpoints_to_try:
-                try:
-                    response = await self._client.get(endpoint, params=endpoint_params)
-                    if response.status_code == 200:
-                        data = response.json()
-                        count = (
-                            len(data.get("items", []))
-                            if isinstance(data, dict)
-                            else len(data)
-                            if isinstance(data, list)
-                            else 0
-                        )
-                        logger.info(
-                            f"[Mealie] Fetched meal plan from {endpoint}: {count} items"
-                        )
-                        return data if isinstance(data, dict) else {"items": data}
-                    if response.status_code == 404:
-                        continue
-                    logger.warning(
-                        f"[Mealie] Endpoint {endpoint} returned {response.status_code}: "
-                        f"{response.text[:500]}"
-                    )
-                    response.raise_for_status()
-                except httpx.HTTPStatusError as e:
-                    if e.response.status_code == 404:
-                        continue
-                    raise
-
-            tried_endpoints = [e[0] for e in endpoints_to_try]
-            logger.error(f"[Mealie] Could not find meal plan endpoint. Tried: {tried_endpoints}")
-            return {
-                "items": [],
-                "start_date": today.isoformat(),
-                "end_date": week_end.isoformat(),
-                "error": "Could not find a meal plan endpoint on this Mealie server.",
-            }
-
-        except httpx.HTTPStatusError as e:
-            error_detail = f"HTTP error: {e.response.status_code}"
-            if e.response.status_code == 401:
-                error_detail = "Authentication failed — check the API token."
-            elif e.response.status_code == 403:
-                error_detail = "The API token doesn't have permission to read meal plans."
-            elif e.response.status_code == 404:
-                error_detail = "Meal plan endpoint not found — check the Mealie version."
-            logger.error(
-                f"[Mealie] HTTP error fetching meal plan: {e.response.status_code} "
-                f"({e.request.method} {e.request.url})"
-            )
-            return {"items": [], "error": error_detail}
-        except httpx.HTTPError as e:
-            logger.exception(f"[Mealie] Network error fetching meal plan: {e}")
-            return {"items": [], "error": f"Network error: {str(e)}"}
-        except Exception as e:
-            logger.exception(f"[Mealie] Unexpected error fetching meal plan: {e}")
-            return {"items": [], "error": f"Unexpected error: {str(e)}"}
+    async def _load_group_slug(self) -> None:
+        """Look up the user's group once: recipe page addresses contain it."""
+        if self._group_slug:
+            return
+        try:
+            user = await _get_json(self._client, "/api/users/self")
+            self._group_slug = str(user.get("groupSlug") or "") or None
+        except (MealieError, AttributeError):
+            # Links fall back to the default group; the plan itself still shows.
+            logger.warning("[Mealie] Could not read the user's group for recipe links")
 
     async def _reload_config_from_db(self) -> None:
         """
@@ -398,148 +452,43 @@ class MealieServicePlugin(ServicePlugin):
 
     @classmethod
     async def test_connection(cls, config: dict[str, Any]) -> dict[str, Any] | None:
-        """Test Mealie API connection and verify API token permissions."""
+        """Check the address, the token and that the meal plan can be read."""
         normalized = cls.normalize_config(config)
-        mealie_url = str(normalized.get("mealie_url") or "").rstrip("/")
-        api_token = str(normalized.get("api_token") or "").strip()
-        group_id = str(normalized.get("group_id") or "").strip()
+        url = _clean_url(normalized.get("mealie_url"))
+        token = str(normalized.get("api_token") or "").strip()
 
-        if not mealie_url or not api_token:
+        if not url or not token:
+            return {"success": False, "message": "Enter the server address and the API token."}
+        if not url.startswith(("http://", "https://")):
             return {
                 "success": False,
-                "message": "Mealie URL and API token are required",
+                "message": "The server address must start with http:// or https://.",
             }
 
-        headers = {"Authorization": f"Bearer {api_token}"}
-        test_results = []
-
+        days = int(normalized.get("days_ahead") or 7)
+        today = datetime.now().date()
         try:
-            async with httpx.AsyncClient(timeout=10.0) as client:
-                logger.info(f"[Mealie Test] Testing connection to {mealie_url}...")
-                try:
-                    response = await client.get(
-                        f"{mealie_url}/api/users/self",
-                        headers=headers,
+            async with httpx.AsyncClient(
+                base_url=url, headers={"Authorization": f"Bearer {token}"}, timeout=10.0
+            ) as client:
+                user = await _get_json(client, "/api/users/self")
+                if not isinstance(user, dict):
+                    raise MealieError(
+                        "That address didn't answer like Mealie — check the server address."
                     )
-                    if response.status_code == 200:
-                        user_data = response.json()
-                        username = user_data.get("username", "unknown")
-                        test_results.append(f"Authentication successful (user: {username})")
-                    elif response.status_code == 401:
-                        return {
-                            "success": False,
-                            "message": "Authentication failed. Please check your API token.",
-                        }
-                    else:
-                        return {
-                            "success": False,
-                            "message": f"Authentication check failed. Status: {response.status_code}",
-                        }
-                except httpx.HTTPStatusError as e:
-                    if e.response.status_code == 401:
-                        return {
-                            "success": False,
-                            "message": "Authentication failed. Please check your API token.",
-                        }
-                    return {
-                        "success": False,
-                        "message": f"Authentication check failed. Status: {e.response.status_code}",
-                    }
+                entries = await _get_meal_plan(client, today, today + timedelta(days=days - 1))
+        except MealieError as e:
+            return {"success": False, "message": str(e)}
+        except Exception:
+            logger.exception("[Mealie Test] Unexpected error")
+            return {"success": False, "message": "The test failed — see the server log."}
 
-                today = datetime.now().date()
-                end_date = today + timedelta(days=7)
-                meal_plan_params = {
-                    "start_date": today.isoformat(),
-                    "end_date": end_date.isoformat(),
-                }
-                if group_id:
-                    meal_plan_params["group_id"] = group_id
-
-                meal_plan_endpoints = [
-                    "/api/households/mealplans",
-                    "/api/meal-plans",
-                    "/api/mealplan",
-                ]
-
-                meal_plan_accessible = False
-                for endpoint in meal_plan_endpoints:
-                    try:
-                        response = await client.get(
-                            f"{mealie_url}{endpoint}",
-                            headers=headers,
-                            params=meal_plan_params,
-                        )
-                        if response.status_code == 200:
-                            meal_plan_accessible = True
-                            data = response.json()
-                            item_count = 0
-                            if isinstance(data, dict):
-                                item_count = len(data.get("items", [])) if "items" in data else 0
-                            elif isinstance(data, list):
-                                item_count = len(data)
-                            test_results.append(
-                                f"Meal plan access successful ({endpoint}: {item_count} items found)"
-                            )
-                            break
-                        if response.status_code == 404:
-                            continue
-                        if response.status_code == 403:
-                            test_results.append(
-                                "Meal plan endpoint accessible but permission denied (403)"
-                            )
-                            break
-                    except httpx.HTTPStatusError as e:
-                        if e.response.status_code == 404:
-                            continue
-                        if e.response.status_code == 403:
-                            test_results.append(
-                                "Meal plan endpoint accessible but permission denied (403)"
-                            )
-                            break
-
-                if not meal_plan_accessible:
-                    test_results.append(
-                        "Could not access meal plan endpoint (may not have meal plans or wrong endpoint)"
-                    )
-
-                try:
-                    response = await client.get(
-                        f"{mealie_url}/api/recipes",
-                        headers=headers,
-                        params={"perPage": 1},
-                    )
-                    if response.status_code == 200:
-                        test_results.append("Recipes API accessible")
-                except Exception:
-                    pass
-
-                if meal_plan_accessible:
-                    return {
-                        "success": True,
-                        "message": "Connection successful!\n" + "\n".join(test_results),
-                    }
-
-                message = (
-                    "Connection successful, but meal plan access failed.\n"
-                    + "\n".join(test_results)
-                    + "\n\nPlease verify:"
-                    + "\n- API token has permission to access meal plans"
-                    + "\n- Meal plans exist for the date range "
-                    + f"({today.isoformat()} to {end_date.isoformat()})"
-                    + "\n- Group ID is correct (if specified)"
-                )
-                return {"success": False, "message": message}
-
-        except httpx.ConnectError:
-            return {
-                "success": False,
-                "message": f"Could not connect to {mealie_url}. Please check the URL.",
-            }
-        except httpx.TimeoutException:
-            return {
-                "success": False,
-                "message": f"Connection to {mealie_url} timed out. Please check the URL and network.",
-            }
-        except Exception as e:
-            logger.exception(f"[Mealie Test] Unexpected error: {e}")
-            return {"success": False, "message": f"Error: {str(e)}"}
+        noun = "entry" if len(entries) == 1 else "entries"
+        span = "day" if days == 1 else f"{days} days"
+        return {
+            "success": True,
+            "message": (
+                f"Connected as {user.get('username') or 'unknown user'}. "
+                f"{len(entries)} meal plan {noun} in the next {span}."
+            ),
+        }
