@@ -12,7 +12,9 @@ env:
   # only temporarily when plugins need unreleased host changes, and say so
   # in the PR.
   # Applies to every trigger (PRs and pushes to main/develop alike).
-  CALVIN_REF: v0.1.0-rc.3
+  # Temporarily a develop commit (CPL-14): mealie's display variants and the
+  # card-grid state keys are not in v0.1.0-rc.3. Back to a tag at rc.4.
+  CALVIN_REF: ec4605e5ef245f9d0d96a471b4c75504fd97f91d
 
 jobs:
   test-plugins:
