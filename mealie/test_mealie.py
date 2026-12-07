@@ -70,7 +70,7 @@ class TestContractShape:
         assert isinstance(md, PluginMetadata)
         assert md.type_id == "mealie"
         assert md.instance_identity == ["mealie_url"]
-        assert md.display_schema["kind"] == "card-grid"
+        assert md.default_display_schema()["kind"] == "card-grid"
         required = {
             key
             for key, field in md.instance_config_schema.items()
@@ -141,7 +141,7 @@ class TestFetchShaping:
                 ]
             }
         )
-        assert [d["title"] for d in shaped["days"]] == ["Today", "Tomorrow"]
+        assert [d["title"] for d in shaped["days"]][:2] == ["Today", "Tomorrow"]
         first = shaped["days"][0]["meals"]
         assert {m["name"] for m in first} == {"Pasta", "Leftovers"}
         pasta = next(m for m in first if m["name"] == "Pasta")
@@ -150,8 +150,7 @@ class TestFetchShaping:
     def test_error_passes_through(self):
         instance = MealieServicePlugin("mealie-x", "Mealie")
         shaped = instance._shape_for_display({"items": [], "error": "boom"})
-        assert shaped["days"][0]["meals"][0]["name"] == "boom"
-        assert shaped["error"] == "boom"
+        assert shaped == {"days": [], "error": "boom"}
 
     async def test_fetch_uses_client(self, plugin, monkeypatch):
         response = MagicMock()
@@ -162,7 +161,7 @@ class TestFetchShaping:
         plugin._client = client
         monkeypatch.setattr(plugin, "_reload_config_from_db", AsyncMock())
         shaped = await plugin.fetch()
-        assert shaped["days"][0]["meals"] == []
+        assert [d["meals"] for d in shaped["days"]] == [[]] * 7
         assert client.get.await_count == 1
 
 
@@ -184,6 +183,8 @@ def server(monkeypatch):
             if isinstance(route, Exception):
                 raise route
             status, body = route
+            if isinstance(body, bytes):
+                return httpx.Response(status, content=body)
             if isinstance(body, str):
                 return httpx.Response(status, text=body, headers={"content-type": "text/html"})
             return httpx.Response(status, json=body)
@@ -272,14 +273,29 @@ class TestRecipeLinks:
 
 
 class TestWhatTheWallShows:
-    """card-grid draws only `days`, so problems and empty plans must be cards."""
+    """The week layout: every day of the range, and states the host words itself."""
 
-    async def test_empty_plan_shows_a_card(self, live):
+    async def test_every_day_is_listed_and_empty_days_keep_their_place(self, live, server):
+        server.routes["/api/households/mealplans"] = _plan(_entry(0), _entry(2))
+        days = (await live.fetch())["days"]
+        assert [bool(d["meals"]) for d in days] == [True, False, True] + [False] * 4
+        assert [d["title"] for d in days][:2] == ["Today", "Tomorrow"]
+
+    async def test_each_day_has_a_date_and_only_today_is_marked(self, live):
+        days = (await live.fetch())["days"]
+        today = datetime.now().date()
+        assert days[0]["date"] == today.isoformat()
+        assert days[0]["date_label"] == f"{today.day} {today:%b}"
+        assert [d["today"] for d in days] == [True] + [False] * 6
+
+    async def test_empty_plan_has_no_rows_and_no_error(self, live):
         shaped = await live.fetch()
-        assert shaped["days"] == [
-            {"date": datetime.now().date().isoformat(), "title": "Next 7 days", "meals": []}
-        ]
+        assert len(shaped["days"]) == 7 and not any(d["meals"] for d in shaped["days"])
         assert "error" not in shaped
+
+    async def test_meal_types_are_sentence_case(self, live, server):
+        server.routes["/api/households/mealplans"] = _plan(_entry(entry_type="breakfast"))
+        assert (await live.fetch())["days"][0]["meals"][0]["type"] == "Breakfast"
 
     @pytest.mark.parametrize(
         ("route", "expected"),
@@ -296,38 +312,37 @@ class TestWhatTheWallShows:
             (RuntimeError("secret internals"), "Something went wrong"),
         ],
     )
-    async def test_failure_is_shown_as_a_card(self, live, server, route, expected):
+    async def test_failure_with_no_earlier_week_is_only_an_error(self, live, server, route, expected):
         server.routes["/api/households/mealplans"] = route
         shaped = await live.fetch()
         assert expected in shaped["error"]
-        assert shaped["days"][0]["meals"] == [{"type": "", "name": shaped["error"], "url": None}]
+        assert shaped["days"] == [] and "as_of" not in shaped
         assert "boom" not in shaped["error"] and "secret" not in shaped["error"]
 
-    async def test_meals_without_position_are_in_meal_order(self, live, server):
+    async def test_meals_are_in_meal_order(self, live, server):
         server.routes["/api/households/mealplans"] = _plan(
-            _entry(entry_type="dinner", name="C"),
-            _entry(entry_type="breakfast", name="A"),
-            _entry(entry_type="lunch", name="B"),
+            _entry(entry_type="snack", name="E", position=0),
+            _entry(entry_type="side", name="D", position=1),
+            _entry(entry_type="dinner", name="C", position=2),
+            _entry(entry_type="breakfast", name="A", position=3),
+            _entry(entry_type="lunch", name="B", position=4),
         )
-        shaped = await live.fetch()
-        assert [m["name"] for m in shaped["days"][0]["meals"]] == ["A", "B", "C"]
+        meals = (await live.fetch())["days"][0]["meals"]
+        assert [m["name"] for m in meals] == ["A", "B", "C", "D", "E"]
 
-    async def test_mealie_manual_order_is_kept(self, live, server):
+    async def test_mealie_manual_order_is_kept_within_a_meal(self, live, server):
         server.routes["/api/households/mealplans"] = _plan(
-            _entry(entry_type="dinner", name="first", position=0),
-            _entry(entry_type="breakfast", name="second", position=1),
+            _entry(name="second", position=1), _entry(name="first", position=0)
         )
-        shaped = await live.fetch()
-        assert [m["name"] for m in shaped["days"][0]["meals"]] == ["first", "second"]
+        meals = (await live.fetch())["days"][0]["meals"]
+        assert [m["name"] for m in meals] == ["first", "second"]
 
-    async def test_days_a_week_or_more_out_carry_the_date(self, live, server):
-        server.routes["/api/households/mealplans"] = _plan(_entry(2), _entry(9))
-        shaped = await live.fetch()
+    async def test_days_are_named_and_dated(self, live, server):
+        await live.configure({**live.config, "days_ahead": 10})
+        days = (await live.fetch())["days"]
         near, far = (datetime.now().date() + timedelta(days=n) for n in (2, 9))
-        assert [d["title"] for d in shaped["days"]] == [
-            f"{near:%A}",
-            f"{far:%A} {far.day} {far:%b}",
-        ]
+        assert (days[2]["title"], days[9]["title"]) == (f"{near:%A}", f"{far:%A}")
+        assert days[9]["date_label"] == f"{far.day} {far:%b}"
 
     async def test_incomplete_entries_do_not_break_the_panel(self, live, server):
         server.routes["/api/households/mealplans"] = _plan(
@@ -337,11 +352,206 @@ class TestWhatTheWallShows:
             _entry(recipe={"name": "No slug", "image": None}),
         )
         shaped = await live.fetch()
-        assert len(shaped["days"]) == 1
         assert [(m["name"], m["url"]) for m in shaped["days"][0]["meals"]] == [
             ("Leftovers", None),
             ("No slug", None),
         ]
+
+
+class TestStale:
+    async def test_a_failure_keeps_the_last_good_week(self, live, server):
+        server.routes["/api/households/mealplans"] = _plan(_entry())
+        good = await live.fetch()
+        server.routes["/api/households/mealplans"] = (500, {})
+        stale = await live.fetch()
+        assert "HTTP 500" in stale["error"]
+        assert stale["days"] == good["days"]
+        as_of = datetime.fromisoformat(stale["as_of"])
+        assert as_of.tzinfo is not None
+        assert abs((datetime.now().astimezone() - as_of).total_seconds()) < 60
+
+    async def test_the_next_day_drops_yesterday(self, live, server, monkeypatch):
+        server.routes["/api/households/mealplans"] = _plan(_entry(0, name="Old"), _entry(1))
+        await live.fetch()
+        later = datetime.now() + timedelta(days=1)
+        monkeypatch.setattr(mealie_module, "_now", lambda: later)
+        server.routes["/api/households/mealplans"] = (500, {})
+        stale = await live.fetch()
+        assert stale["days"][0]["date"] == later.date().isoformat()
+        assert stale["days"][0]["today"] is True
+        # Only the days the good answer covered: the new last day is unknown.
+        assert len(stale["days"]) == 6
+
+    async def test_success_clears_the_error(self, live, server):
+        server.routes["/api/households/mealplans"] = (500, {})
+        await live.fetch()
+        server.routes["/api/households/mealplans"] = _plan(_entry())
+        assert not {"error", "as_of"} & set(await live.fetch())
+
+    async def test_a_changed_server_forgets_the_week(self, live, server):
+        server.routes["/api/households/mealplans"] = _plan(_entry())
+        await live.fetch()
+        await live.configure({**live.config, "mealie_url": "http://other.local"})
+        server.routes["/api/households/mealplans"] = (500, {})
+        assert (await live.fetch())["days"] == []
+
+
+def _at(hour):
+    return lambda: datetime.now().replace(hour=hour, minute=0)
+
+
+@pytest.fixture
+async def tonight(live, monkeypatch):
+    await live.configure({**live.config, "layout": "tonight"})
+    monkeypatch.setattr(mealie_module, "_now", _at(12))
+    return live
+
+
+def _recipe(name="Salmon", **extra):
+    return {"id": "abc-123", "name": name, "slug": name.lower(), "image": "k1", **extra}
+
+
+class TestLayoutSetting:
+    def test_variants(self):
+        md = MealieServicePlugin.metadata
+        field = md.instance_config_schema["layout"]
+        assert field["default"] == "week"
+        assert [(o["value"], o["label"]) for o in field["ui"]["options"]] == [
+            ("week", "Week"),
+            ("tonight", "Tonight first"),
+        ]
+        assert md.display_schema_for({"layout": "week"})["kind"] == "card-grid"
+        assert md.display_schema_for({"layout": "tonight"})["kind"] == "spotlight"
+
+    def test_a_saved_instance_without_the_key_is_week(self):
+        saved = {"mealie_url": "http://m", "api_token": "t"}
+        assert MealieServicePlugin.metadata.display_schema_for(saved)["kind"] == "card-grid"
+
+    async def test_payload_follows_the_setting(self, live):
+        assert "hero" not in await live.fetch()
+        await live.configure({**live.config, "layout": "tonight"})
+        assert "hero" in await live.fetch()
+
+    def test_week_schema_binds_the_host_states(self):
+        schema = MealieServicePlugin.metadata.display_schema_for({})
+        assert schema["card"]["highlight_path"] == "$.today"
+        assert schema["card"]["date_path"] == "$.date_label"
+        assert schema["error_path"] == "$.error"
+        assert schema["layout"] == {"columns": "auto-fit-220"}
+        for key in ("error_text", "stale_text", "empty_text", "empty_help"):
+            assert schema[key]
+
+
+class TestTonightFirst:
+    async def test_hero_is_tonights_dinner_and_the_rest_is_the_list(self, tonight, server):
+        server.routes["/api/households/mealplans"] = _plan(
+            _entry(entry_type="lunch", name="Soup"),
+            _entry(recipe=_recipe(totalTime="35 minutes", recipeServings=4)),
+            _entry(1, name="Stew"),
+            _entry(1, entry_type="lunch", name="Salad"),
+        )
+        shaped = await tonight.fetch()
+        assert shaped["hero"] == {
+            "kicker": "Tonight",
+            "name": "Salmon",
+            "meta": "Ready in 35 minutes, serves 4",
+            "image_id": "abc-123",
+            "url": "http://mealie.local:9000/g/family/r/salmon",
+        }
+        assert shaped["list_title"] == "This week"
+        today, tomorrow, third = shaped["days"][:3]
+        assert (today["day"], today["main"], today["more"]) == ("Today", "Soup", "Lunch")
+        assert (tomorrow["day"], tomorrow["main"], tomorrow["more"]) == (
+            "Tomorrow",
+            "Stew",
+            "Lunch: Salad",
+        )
+        assert third["main"] is None and len(shaped["days"]) == 7
+
+    async def test_a_day_with_only_the_hero_is_not_listed_twice(self, tonight, server):
+        server.routes["/api/households/mealplans"] = _plan(_entry())
+        assert (await tonight.fetch())["days"][0]["day"] == "Tomorrow"
+
+    @pytest.mark.parametrize(
+        ("hour", "entries", "kicker"),
+        [
+            (12, [(0, "lunch"), (1, "dinner")], "Today's lunch"),
+            (15, [(0, "lunch"), (1, "lunch")], "Tomorrow's lunch"),
+            (8, [(0, "breakfast")], "Today's breakfast"),
+            (11, [(0, "breakfast"), (1, "dinner")], "Tomorrow's dinner"),
+            (23, [(0, "dinner")], "Tonight"),
+        ],
+    )
+    async def test_without_a_dinner_tonight_the_next_meal_leads(
+        self, tonight, server, monkeypatch, hour, entries, kicker
+    ):
+        monkeypatch.setattr(mealie_module, "_now", _at(hour))
+        server.routes["/api/households/mealplans"] = _plan(
+            *[_entry(day, entry_type=kind) for day, kind in entries]
+        )
+        assert (await tonight.fetch())["hero"]["kicker"] == kicker
+
+    @pytest.mark.parametrize(
+        ("extra", "meta"),
+        [
+            ({"totalTime": "1 hour 30 minutes", "recipeYield": "6 servings"}, "Ready in 90 minutes, serves 6"),
+            ({"totalTime": "PT1H5M"}, "Ready in 65 minutes"),
+            ({"totalTime": "45", "recipeServings": 2.0}, "Ready in 45 minutes, serves 2"),
+            ({"recipeServings": 0, "recipeYield": "4"}, "Serves 4"),
+            ({"totalTime": "a while", "recipeYield": "12 cookies"}, None),
+            ({}, None),
+        ],
+    )
+    async def test_time_and_yield(self, tonight, server, extra, meta):
+        server.routes["/api/households/mealplans"] = _plan(_entry(recipe=_recipe(**extra)))
+        assert (await tonight.fetch())["hero"]["meta"] == meta
+
+    async def test_no_photo_is_a_type_only_hero(self, tonight, server):
+        server.routes["/api/households/mealplans"] = _plan(_entry(recipe=_recipe(image=None)))
+        assert (await tonight.fetch())["hero"]["image_id"] is None
+
+    async def test_nothing_planned(self, tonight):
+        shaped = await tonight.fetch()
+        assert shaped["hero"] is None and shaped["days"] == []
+
+    async def test_failure_is_only_an_error(self, tonight, server):
+        server.routes["/api/households/mealplans"] = _plan(_entry())
+        await tonight.fetch()
+        server.routes["/api/households/mealplans"] = (500, {})
+        shaped = await tonight.fetch()
+        assert "HTTP 500" in shaped["error"]
+        assert shaped["hero"] is None and shaped["days"] == []
+
+
+IMAGE_PATH = "/api/media/recipes/abc-123/images/min-original.webp"
+
+
+class TestFetchImage:
+    @pytest.fixture
+    async def planned(self, tonight, server):
+        server.routes["/api/households/mealplans"] = _plan(_entry(recipe=_recipe()))
+        server.routes[IMAGE_PATH] = (200, b"RIFFxxxxWEBP")
+        await tonight.fetch()
+        return tonight
+
+    async def test_returns_the_photo_using_the_instance_token(self, planned, server):
+        assert await planned.fetch_image("abc-123") == b"RIFFxxxxWEBP"
+        request = server.requests[-1]
+        assert request.url.path == IMAGE_PATH
+        assert request.headers["authorization"] == "Bearer test-api-token"
+
+    @pytest.mark.parametrize("image_id", ["other", "..", "abc-123/../x", ""])
+    async def test_only_ids_from_the_plan_are_requested(self, planned, server, image_id):
+        before = len(server.requests)
+        assert await planned.fetch_image(image_id) is None
+        assert len(server.requests) == before
+
+    @pytest.mark.parametrize(
+        "route", [(404, {}), (401, {}), (302, {}), httpx.ConnectError("x"), httpx.ReadTimeout("")]
+    )
+    async def test_a_failure_is_none(self, planned, server, route):
+        server.routes[IMAGE_PATH] = route
+        assert await planned.fetch_image("abc-123") is None
 
 
 class TestConnectionTest:
