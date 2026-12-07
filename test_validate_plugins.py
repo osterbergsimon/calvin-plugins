@@ -884,6 +884,12 @@ def test_validator_accepts_display_variants(tmp_path):
         ('"variant_key": "layout"', '"variant_key": "other"', "variant_key must name"),
         ('"default_variant": "one"', '"default_variant": "two"', "default_variant must name"),
         ('{"kind": "status"}', '{"type": "api"}', "variants.one must declare a kind"),
+        ('{"kind": "status"}', '{"kind": "carousel"}', "variants.one.kind must be one of"),
+        (
+            '{"kind": "status"}',
+            '{"kind": "status", "panel_variant": "huge"}',
+            "variants.one.panel_variant must be one of",
+        ),
         ('{"value": "one"', '{"value": "two"', "option 'two' names no variant"),
         ('"default_variant": "one",', '"default_variant": "one", "kind": "status",', "exactly"),
         ('"variants": {"one": {"kind": "status"}}', '"variants": {}', "at least one variant"),

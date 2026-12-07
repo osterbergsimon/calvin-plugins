@@ -169,6 +169,23 @@ _THEME_FUNC_RE = re.compile(
 )
 # Keys from the retired pre-1.0 display contract; their presence fails validation.
 LEGACY_DISPLAY_KEYS = frozenset({"type", "api_endpoint", "render_template", "component", "data_schema"})
+# Mirrors the host's SUPPORTED_DISPLAY_KINDS and DISPLAY_PANEL_VARIANTS
+# (calvin backend/app/plugins/definitions.py).
+SUPPORTED_DISPLAY_KINDS = frozenset(
+    {
+        "card-grid",
+        "iframe",
+        "image-with-caption",
+        "item-list",
+        "metric-dashboard",
+        "spotlight",
+        "status",
+        "switch-grid",
+        "weather-forecast",
+        "web-component",
+    }
+)
+DISPLAY_PANEL_VARIANTS = frozenset({"default", "dense", "media", "iframe"})
 # Family protocol base class -> plugin type
 FAMILY_BASES = {
     "CalendarPlugin": "calendar",
@@ -520,6 +537,18 @@ def validate_display(record: MetadataRecord, schema_name: str, schema: ast.Dict 
         record.errors.append(f"{schema_name} must declare a kind")
 
 
+def validate_variant_values(record: MetadataRecord, name: str, schema: ast.Dict) -> None:
+    """The host refuses to load a variant with a kind or panel_variant it lacks."""
+    for key, supported in (
+        ("kind", SUPPORTED_DISPLAY_KINDS),
+        ("panel_variant", DISPLAY_PANEL_VARIANTS),
+    ):
+        node = dict_value(schema, key)
+        if node is not None and literal_string(node) not in supported:
+            allowed = ", ".join(sorted(supported))
+            record.errors.append(f"{name}.{key} must be one of: {allowed}")
+
+
 def validate_display_variants(record: MetadataRecord, schema: ast.Dict, keys: set) -> None:
     """Mirrors the host's rules for named display variants (PLUGIN_INTERFACE.md)."""
     if keys != {"variant_key", "default_variant", "variants"}:
@@ -536,6 +565,7 @@ def validate_display_variants(record: MetadataRecord, schema: ast.Dict, keys: se
             record.errors.append("display_schema.variants entries must be named schema objects")
             continue
         validate_display(record, f"display_schema.variants.{name}", node)
+        validate_variant_values(record, f"display_schema.variants.{name}", node)
     if literal_string(dict_value(schema, "default_variant")) not in names:
         record.errors.append("display_schema.default_variant must name one of the variants")
 

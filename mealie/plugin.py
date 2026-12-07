@@ -20,12 +20,14 @@ from app.plugins.protocols import ServicePlugin
 
 # Mealie 1.x and later; the second path is the name it had before households.
 MEALPLAN_PATHS = ("/api/households/mealplans", "/api/groups/mealplans")
-# The order of the meals in a day; any other type comes after these.
+# The order of a day's meals when Mealie gives no positions; other types last.
 MEAL_ORDER = ("breakfast", "lunch", "dinner", "side")
 # Tonight first: until what hour today's earlier meals can still lead.
 STILL_TO_COME_UNTIL = {"breakfast": 10, "lunch": 14}
 # The longest range listed day by day (the setting allows 30).
 MAX_DAYS = 31
+# The largest photo Calvin takes; reading stops here.
+MAX_IMAGE_BYTES = 10 * 1024 * 1024
 # Mealie recipe ids are UUIDs; nothing else is ever put in a media path.
 IMAGE_ID = re.compile(r"[A-Za-z0-9-]{1,64}")
 TOTAL_TIME = re.compile(
@@ -111,12 +113,21 @@ def _meal_type(entry: dict[str, Any]) -> str:
     return str(entry.get("entryType") or entry.get("type") or "meal").lower()
 
 
-def _meal_order(entry: dict[str, Any]) -> tuple[int, int]:
-    """Breakfast, lunch, dinner, side, other; the user's own order within each."""
+def _meal_rank(entry: dict[str, Any]) -> int:
     meal = _meal_type(entry)
-    rank = MEAL_ORDER.index(meal) if meal in MEAL_ORDER else len(MEAL_ORDER)
-    position = entry.get("position")
-    return rank, position if isinstance(position, int) else 0
+    return MEAL_ORDER.index(meal) if meal in MEAL_ORDER else len(MEAL_ORDER)
+
+
+def _in_meal_order(entries: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """One day's entries: the user's own order, else the order of the meals."""
+    if all(isinstance(e.get("position"), int) for e in entries):
+        return sorted(entries, key=lambda e: (e["position"], _meal_rank(e)))
+    return sorted(entries, key=_meal_rank)
+
+
+def _is_past(meal: str, now: datetime) -> bool:
+    """Whether today's breakfast or lunch is over; other meals have no set time."""
+    return meal in STILL_TO_COME_UNTIL and now.hour >= STILL_TO_COME_UNTIL[meal]
 
 
 def _day_title(day: date) -> str:
@@ -356,7 +367,7 @@ class MealieServicePlugin(ServicePlugin):
         self._group_slug: str | None = None
         # The last plan Mealie answered with, shown while it fails.
         self._last_good: dict[str, Any] | None = None
-        # Recipe ids with a photo in that plan: all fetch_image will serve.
+        # The photo named in the last payload: all fetch_image will serve.
         self._image_ids: set[str] = set()
 
     # Config accessors — values live in self.config (schema-normalized);
@@ -402,7 +413,7 @@ class MealieServicePlugin(ServicePlugin):
         if (self.mealie_url, self.api_token) != account:
             # Another server or user: their plan is not this one's.
             self._last_good = None
-            self._image_ids = set()
+        self._image_ids = set()
         self._group_slug = None
         if self._client:
             await self._client.aclose()
@@ -448,28 +459,53 @@ class MealieServicePlugin(ServicePlugin):
 
         raw = await self._fetch_meal_plan(start_date=start_date, end_date=end_date)
         if self.config.get("layout") == "tonight":
-            return self._shape_tonight(raw)
-        return self._shape_for_display(raw)
+            shaped = self._shape_tonight(raw)
+        else:
+            shaped = self._shape_for_display(raw)
+        image_id = (shaped.get("hero") or {}).get("image_id")
+        self._image_ids = {image_id} if image_id else set()
+        return shaped
 
     async def fetch_image(self, image_id: str) -> bytes | None:
-        """The photo of a recipe in the plan, read with this instance's token."""
+        """The photo the payload names, read with this instance's token."""
         if image_id not in self._image_ids:
             return None
         try:
             if not self._client:
                 await self.initialize()
-            response = await self._client.get(
+            async with self._client.stream(
+                "GET",
                 f"/api/media/recipes/{image_id}/images/min-original.webp",
+                # Unpacking could grow past the limit before it is checked.
+                headers={"Accept-Encoding": "identity"},
                 # Under the 20 seconds Calvin waits.
                 timeout=15.0,
-            )
+            ) as response:
+                if response.status_code != 200:
+                    logger.warning(f"[Mealie] Recipe photo answered {response.status_code}")
+                    return None
+                return await self._read_photo(response)
         except (httpx.HTTPError, httpx.InvalidURL, ValueError) as e:
             logger.warning(f"[Mealie] Recipe photo request failed: {type(e).__name__}")
             return None
-        if response.status_code != 200:
-            logger.warning(f"[Mealie] Recipe photo answered {response.status_code}")
+
+    @staticmethod
+    async def _read_photo(response: httpx.Response) -> bytes | None:
+        """The body, or None once it is more than Calvin would take."""
+        if response.headers.get("content-encoding", "identity") != "identity":
+            logger.warning("[Mealie] Recipe photo came compressed; not read")
             return None
-        return response.content
+        declared = response.headers.get("content-length", "")
+        data = bytearray()
+        if not (declared.isdigit() and int(declared) > MAX_IMAGE_BYTES):
+            async for chunk in response.aiter_bytes():
+                data += chunk
+                if len(data) > MAX_IMAGE_BYTES:
+                    break
+            else:
+                return bytes(data)
+        logger.warning("[Mealie] Recipe photo is too large")
+        return None
 
     def _date_range(self, raw: dict[str, Any]) -> list[date]:
         """Every day the plan was asked for."""
@@ -485,9 +521,12 @@ class MealieServicePlugin(ServicePlugin):
     def _meals_by_date(self, entries: list[Any]) -> dict[str, list[dict[str, Any]]]:
         """Named meals per ISO date, in meal order."""
         group = self._group_slug or DEFAULT_GROUP_SLUG
-        usable = [e for e in entries if isinstance(e, dict) and e.get("date")]
+        days: dict[str, list[dict[str, Any]]] = {}
+        for entry in entries:
+            if isinstance(entry, dict) and entry.get("date"):
+                days.setdefault(str(entry["date"]), []).append(entry)
         by_date: dict[str, list[dict[str, Any]]] = {}
-        for entry in sorted(usable, key=_meal_order):
+        for entry in (e for day in days.values() for e in _in_meal_order(day)):
             recipe = entry.get("recipe") or {}
             name = recipe.get("name") or entry.get("title") or entry.get("name")
             if not name:
@@ -568,19 +607,27 @@ class MealieServicePlugin(ServicePlugin):
                 "image_id": _image_id(recipe),
                 "url": hero["url"],
             }
+        now = _now()
         for day, meals in planned:
-            rest = [m for m in meals if m is not hero]
-            if day == hero_day and not rest:
+            rest = [
+                m
+                for m in meals
+                if m is not hero and not (day == now.date() and _is_past(m["type"], now))
+            ]
+            # The hero's day, and a day whose meals are over, only list what is
+            # still to come; a day with nothing planned keeps its row.
+            if not rest and (meals or day == hero_day):
                 continue
             main = next((m for m in rest if m["type"] == "dinner"), rest[0] if rest else None)
-            more = []
-            if main and main["type"] != "dinner":
-                more.append(main["type"].capitalize())
-            more += [f"{m['type'].capitalize()}: {m['name']}" for m in rest if m is not main]
+            more = [f"{m['type'].capitalize()}: {m['name']}" for m in rest if m is not main]
+            name = main["name"] if main else None
+            # The short wall drops `more`, so the type goes in the main line.
+            if main and (main["type"] != "dinner" or day == hero_day):
+                name = f"{main['type'].capitalize()}: {name}"
             shaped["days"].append(
                 {
                     "day": _list_day(day),
-                    "main": main["name"] if main else None,
+                    "main": name,
                     "more": ". ".join(more) or None,
                     "url": main["url"] if main else None,
                 }
@@ -596,7 +643,11 @@ class MealieServicePlugin(ServicePlugin):
         for day, meals in planned:
             if day == now.date():
                 meal = next((m for m in meals if m["type"] == "dinner"), None) or next(
-                    (m for m in meals if now.hour < STILL_TO_COME_UNTIL.get(m["type"], 0)),
+                    (
+                        m
+                        for m in meals
+                        if m["type"] in STILL_TO_COME_UNTIL and not _is_past(m["type"], now)
+                    ),
                     None,
                 )
             else:
@@ -650,8 +701,6 @@ class MealieServicePlugin(ServicePlugin):
             "end": end,
             "as_of": _now().astimezone().isoformat(timespec="seconds"),
         }
-        recipes = [e.get("recipe") for e in items if isinstance(e, dict)]
-        self._image_ids = {i for r in recipes if r and (i := _image_id(r))}
 
     async def _load_group_slug(self) -> None:
         """Look up the user's group once: recipe page addresses contain it."""

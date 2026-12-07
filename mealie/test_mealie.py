@@ -182,6 +182,8 @@ def server(monkeypatch):
             route = self.routes.get(request.url.path, (404, {"detail": "Not Found"}))
             if isinstance(route, Exception):
                 raise route
+            if isinstance(route, httpx.Response):
+                return route
             status, body = route
             if isinstance(body, bytes):
                 return httpx.Response(status, content=body)
@@ -321,11 +323,11 @@ class TestWhatTheWallShows:
 
     async def test_meals_are_in_meal_order(self, live, server):
         server.routes["/api/households/mealplans"] = _plan(
-            _entry(entry_type="snack", name="E", position=0),
-            _entry(entry_type="side", name="D", position=1),
-            _entry(entry_type="dinner", name="C", position=2),
-            _entry(entry_type="breakfast", name="A", position=3),
-            _entry(entry_type="lunch", name="B", position=4),
+            _entry(entry_type="snack", name="E"),
+            _entry(entry_type="side", name="D"),
+            _entry(entry_type="dinner", name="C"),
+            _entry(entry_type="breakfast", name="A"),
+            _entry(entry_type="lunch", name="B"),
         )
         meals = (await live.fetch())["days"][0]["meals"]
         assert [m["name"] for m in meals] == ["A", "B", "C", "D", "E"]
@@ -336,6 +338,22 @@ class TestWhatTheWallShows:
         )
         meals = (await live.fetch())["days"][0]["meals"]
         assert [m["name"] for m in meals] == ["first", "second"]
+
+    async def test_mealie_positions_win_over_the_meal_order(self, live, server):
+        server.routes["/api/households/mealplans"] = _plan(
+            _entry(entry_type="breakfast", name="Breakfast second", position=1),
+            _entry(entry_type="dinner", name="Dinner first", position=0),
+        )
+        meals = (await live.fetch())["days"][0]["meals"]
+        assert [m["name"] for m in meals] == ["Dinner first", "Breakfast second"]
+
+    async def test_a_day_with_a_missing_position_uses_the_meal_order(self, live, server):
+        server.routes["/api/households/mealplans"] = _plan(
+            _entry(entry_type="dinner", name="C", position=0),
+            _entry(entry_type="breakfast", name="A"),
+        )
+        meals = (await live.fetch())["days"][0]["meals"]
+        assert [m["name"] for m in meals] == ["A", "C"]
 
     async def test_days_are_named_and_dated(self, live, server):
         await live.configure({**live.config, "days_ahead": 10})
@@ -460,7 +478,7 @@ class TestTonightFirst:
         }
         assert shaped["list_title"] == "This week"
         today, tomorrow, third = shaped["days"][:3]
-        assert (today["day"], today["main"], today["more"]) == ("Today", "Soup", "Lunch")
+        assert (today["day"], today["main"], today["more"]) == ("Today", "Lunch: Soup", None)
         assert (tomorrow["day"], tomorrow["main"], tomorrow["more"]) == (
             "Tomorrow",
             "Stew",
@@ -471,6 +489,48 @@ class TestTonightFirst:
     async def test_a_day_with_only_the_hero_is_not_listed_twice(self, tonight, server):
         server.routes["/api/households/mealplans"] = _plan(_entry())
         assert (await tonight.fetch())["days"][0]["day"] == "Tomorrow"
+
+    @pytest.mark.parametrize(
+        ("hour", "main", "more"),
+        [
+            (8, "Breakfast: Oats", "Lunch: Soup. Dessert: Pie"),
+            (12, "Lunch: Soup", "Dessert: Pie"),
+            (19, "Dessert: Pie", None),
+        ],
+    )
+    async def test_today_lists_only_meals_still_to_come(
+        self, tonight, server, monkeypatch, hour, main, more
+    ):
+        monkeypatch.setattr(mealie_module, "_now", _at(hour))
+        server.routes["/api/households/mealplans"] = _plan(
+            _entry(entry_type="breakfast", name="Oats"),
+            _entry(entry_type="lunch", name="Soup"),
+            _entry(name="Salmon"),
+            _entry(entry_type="dessert", name="Pie"),
+        )
+        shaped = await tonight.fetch()
+        assert shaped["hero"]["name"] == "Salmon"
+        row = shaped["days"][0]
+        assert (row["day"], row["main"], row["more"]) == ("Today", main, more)
+
+    @pytest.mark.parametrize("dinner_tonight", [True, False])
+    async def test_a_day_whose_meals_are_past_is_left_out(
+        self, tonight, server, monkeypatch, dinner_tonight
+    ):
+        monkeypatch.setattr(mealie_module, "_now", _at(19))
+        server.routes["/api/households/mealplans"] = _plan(
+            _entry(entry_type="breakfast", name="Oats"),
+            _entry(0 if dinner_tonight else 1, name="Salmon"),
+        )
+        shaped = await tonight.fetch()
+        assert "Today" not in [d["day"] for d in shaped["days"]]
+
+    async def test_a_row_without_a_dinner_names_the_meal_in_its_main_line(self, tonight, server):
+        server.routes["/api/households/mealplans"] = _plan(
+            _entry(), _entry(2, entry_type="snack", name="Apple slices")
+        )
+        row = (await tonight.fetch())["days"][1]
+        assert (row["main"], row["more"]) == ("Snack: Apple slices", None)
 
     @pytest.mark.parametrize(
         ("hour", "entries", "kicker"),
@@ -552,6 +612,76 @@ class TestFetchImage:
     async def test_a_failure_is_none(self, planned, server, route):
         server.routes[IMAGE_PATH] = route
         assert await planned.fetch_image("abc-123") is None
+
+
+LIMIT = 10 * 1024 * 1024
+
+
+class _Body(httpx.AsyncByteStream):
+    """A photo sent in pieces, counting how many were read."""
+
+    def __init__(self, size):
+        self.size, self.read = size, 0
+
+    async def __aiter__(self):
+        left = self.size
+        while left:
+            piece = min(left, 1024 * 1024)
+            left -= piece
+            self.read += piece
+            yield b"x" * piece
+
+
+class TestFetchImageLimits:
+    @pytest.fixture
+    async def planned(self, tonight, server):
+        server.routes["/api/households/mealplans"] = _plan(
+            _entry(recipe=_recipe()),
+            _entry(1, recipe=_recipe("Stew", id="def-456")),
+        )
+        server.routes[IMAGE_PATH] = (200, b"RIFFxxxxWEBP")
+        server.routes[IMAGE_PATH.replace("abc-123", "def-456")] = (200, b"RIFFxxxxWEBP")
+        await tonight.fetch()
+        return tonight
+
+    async def test_a_photo_at_the_hosts_limit_is_returned(self, planned, server):
+        server.routes[IMAGE_PATH] = httpx.Response(200, stream=_Body(LIMIT))
+        assert len(await planned.fetch_image("abc-123")) == LIMIT
+
+    async def test_reading_stops_once_over_the_limit(self, planned, server):
+        body = _Body(50 * 1024 * 1024)
+        server.routes[IMAGE_PATH] = httpx.Response(200, stream=body)
+        assert await planned.fetch_image("abc-123") is None
+        assert body.read <= LIMIT + 1024 * 1024
+
+    async def test_a_declared_oversize_is_not_read(self, planned, server):
+        body = _Body(LIMIT + 1)
+        server.routes[IMAGE_PATH] = httpx.Response(
+            200, headers={"content-length": str(LIMIT + 1)}, stream=body
+        )
+        assert await planned.fetch_image("abc-123") is None
+        assert body.read == 0
+
+    async def test_a_compressed_answer_is_not_unpacked(self, planned, server):
+        body = _Body(10)
+        server.routes[IMAGE_PATH] = httpx.Response(
+            200, headers={"content-encoding": "gzip"}, stream=body
+        )
+        assert await planned.fetch_image("abc-123") is None
+        assert body.read == 0
+        assert server.requests[-1].headers["accept-encoding"] == "identity"
+
+    async def test_only_the_heros_photo_is_served(self, planned, server):
+        before = len(server.requests)
+        assert await planned.fetch_image("def-456") is None
+        assert len(server.requests) == before
+
+    async def test_the_week_layout_serves_no_photo(self, planned, server):
+        await planned.configure({**planned.config, "layout": "week"})
+        await planned.fetch()
+        before = len(server.requests)
+        assert await planned.fetch_image("abc-123") is None
+        assert len(server.requests) == before
 
 
 class TestConnectionTest:
