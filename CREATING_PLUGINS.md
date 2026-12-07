@@ -232,8 +232,10 @@ themes; custom properties inherit into shadow DOM. See
   schema (see `mealie._shape_for_display` for the pattern) and let the
   renderer draw it.
 - **Copy is interface.** Error strings in payloads (`{"error": "..."}`)
-  surface on the wall — write direction ("Authentication failed — check the
-  API token"), not stack traces.
+  are for the wall — write direction ("Authentication failed — check the
+  API token"), not stack traces. The `card-grid` renderer draws only its
+  cards, so give an error (and an empty result) a card of its own, as mealie
+  does.
 
 ## Testing
 
