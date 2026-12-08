@@ -10,6 +10,12 @@ import re
 from dataclasses import dataclass, field
 from pathlib import Path
 
+try:  # packaging is present in CI's Calvin venv; keep the script runnable without it.
+    from packaging.version import InvalidVersion, Version as _Pep440Version
+except ImportError:  # pragma: no cover - exercised only on a bare interpreter
+    InvalidVersion = ValueError  # type: ignore[assignment,misc]
+    _Pep440Version = None
+
 REPO_ROOT = Path(__file__).resolve().parents[1]
 
 # Mirrors backend app.services.csp.validate_origin (this repo cannot import the backend).
@@ -61,6 +67,19 @@ VALID_ACTION_SCOPES = frozenset({"global", "instance"})
 VALID_PLUGIN_TYPES = frozenset({"calendar", "image", "service", "backend", "theme"})
 REQUIRED_PLUGIN_MANIFEST_FIELDS = ("id", "name", "version", "type")
 SUPPORTED_API_VERSION = 1
+
+# Mirrors app.plugins.compat._CLAUSE on the Calvin side (this repo cannot import
+# the backend): only >= and < clauses, comma-separated, in Calvin's spelling.
+_CALVIN_CLAUSE_RE = re.compile(r"^(>=|<)\s*([0-9][0-9A-Za-z.+-]*)$")
+# PEP 440's public version grammar, used only when packaging is unavailable.
+_PEP440_RE = re.compile(
+    r"[0-9]+(?:\.[0-9]+)*"
+    r"(?:[-_.]?(?:a|b|c|rc|alpha|beta|pre|preview)[-_.]?[0-9]*)?"
+    r"(?:-[0-9]+|[-_.]?post[-_.]?[0-9]*)?"
+    r"(?:[-_.]?dev[-_.]?[0-9]*)?"
+    r"(?:\+[A-Za-z0-9]+(?:[-_.][A-Za-z0-9]+)*)?",
+    re.IGNORECASE,
+)
 
 # Copy rules (docs/design/2026-10-31-plugin-copy.md §5).
 PLUGIN_NAME_MAX = 28
@@ -271,6 +290,27 @@ def load_json(path: Path) -> tuple[dict | None, str | None]:
     if not isinstance(data, dict):
         return None, "must contain a JSON object"
     return data, None
+
+
+def _is_parsable_version(value: str) -> bool:
+    if _Pep440Version is None:
+        return bool(_PEP440_RE.fullmatch(value))
+    try:
+        _Pep440Version(value)
+    except InvalidVersion:
+        return False
+    return True
+
+
+def is_valid_calvin_requirement(value: object) -> bool:
+    """Whether ``value`` parses exactly as app.plugins.compat._parse does."""
+    if not isinstance(value, str):
+        return False
+    for part in value.split(","):
+        match = _CALVIN_CLAUSE_RE.match(part.strip())
+        if not match or not _is_parsable_version(match.group(2)):
+            return False
+    return True
 
 
 class MetadataVisitor(ast.NodeVisitor):
@@ -600,6 +640,27 @@ def published_plugin_ids(manifest: dict | None = None) -> list[str]:
     ]
 
 
+def _validate_releases(label: str, releases: object) -> list[str]:
+    if not isinstance(releases, list):
+        return [f"plugins.json: releases must be a list for {label}"]
+    errors: list[str] = []
+    for index, release in enumerate(releases):
+        where = f"plugins.json: releases[{index}] for {label}"
+        if not isinstance(release, dict):
+            errors.append(f"{where} must be an object")
+            continue
+        version = release.get("version")
+        if not isinstance(version, str) or not _is_parsable_version(version):
+            errors.append(f"{where} version must be a version string")
+        ref = release.get("ref")
+        if not isinstance(ref, str) or not ref.strip():
+            errors.append(f"{where} must name its catalog tag in ref")
+        calvin = release.get("calvin")
+        if calvin is not None and not is_valid_calvin_requirement(calvin):
+            errors.append(f"{where} calvin {calvin!r} is not a valid requirement")
+    return errors
+
+
 def validate_repository_manifest() -> list[str]:
     errors: list[str] = []
     manifest, manifest_error = load_json(REPO_ROOT / "plugins.json")
@@ -610,11 +671,52 @@ def validate_repository_manifest() -> list[str]:
         if not isinstance(entry, dict):
             errors.append(f"plugins.json: plugin entry {index} must be an object")
             continue
+        label = entry.get("id", index)
         if "catalog" in entry and not isinstance(entry["catalog"], bool):
-            errors.append(f"plugins.json: catalog must be a boolean for {entry.get('id', index)}")
+            errors.append(f"plugins.json: catalog must be a boolean for {label}")
+        if "calvin" in entry and not is_valid_calvin_requirement(entry["calvin"]):
+            errors.append(
+                f"plugins.json: calvin {entry['calvin']!r} is not a valid requirement "
+                f"for {label}"
+            )
+        if "releases" in entry:
+            errors.extend(_validate_releases(str(label), entry["releases"]))
     for index, entry in enumerate(manifest.get("themes", [])):
         if not isinstance(entry, dict):
             errors.append(f"plugins.json: theme entry {index} must be an object")
+    return errors
+
+
+def validate_calvin_mirror(manifest: dict) -> list[str]:
+    """The ``calvin`` in plugins.json must equal the plugin's requirements.calvin."""
+    errors: list[str] = []
+    for entry in manifest.get("plugins", []):
+        if not isinstance(entry, dict) or not entry.get("path"):
+            continue
+        plugin_id = entry.get("id", entry["path"])
+        plugin_manifest, error = load_json(REPO_ROOT / entry["path"] / "plugin.json")
+        if error or plugin_manifest is None:
+            continue
+        requirements = plugin_manifest.get("requirements")
+        requirement = requirements.get("calvin") if isinstance(requirements, dict) else None
+        mirrored = entry.get("calvin")
+        if requirement == mirrored:
+            continue
+        if requirement is None:
+            errors.append(
+                f"plugins.json: calvin {mirrored!r} for {plugin_id} has no matching "
+                "requirements.calvin in its plugin.json"
+            )
+        elif mirrored is None:
+            errors.append(
+                f"plugins.json: {plugin_id} is missing the calvin mirror of its "
+                f"plugin.json requirements.calvin {requirement!r}"
+            )
+        else:
+            errors.append(
+                f"plugins.json: calvin {mirrored!r} for {plugin_id} does not match "
+                f"plugin.json requirements.calvin {requirement!r}"
+            )
     return errors
 
 
@@ -717,6 +819,19 @@ def validate_plugin_manifest(plugin_py: Path) -> tuple[list[str], dict | None]:
             f"{display_path(manifest_path)}: 'python_dependencies' was retired in contract 1.0 "
             "— use dependencies.packages"
         )
+
+    requirements = manifest.get("requirements")
+    if requirements is not None:
+        if not isinstance(requirements, dict):
+            errors.append(f"{display_path(manifest_path)}: requirements must be an object")
+        else:
+            calvin = requirements.get("calvin")
+            if calvin is not None and not is_valid_calvin_requirement(calvin):
+                errors.append(
+                    f"{display_path(manifest_path)}: requirements.calvin {calvin!r} is not a "
+                    "valid requirement (only >= and < clauses, comma-separated, with versions "
+                    'such as ">=0.1.0-rc.4")'
+                )
 
     return errors, manifest
 
@@ -948,6 +1063,9 @@ def validate_plugins(paths: list[Path] | None = None) -> list[str]:
                 errors.append(f"{display_path(path)}: {error}")
     if paths is None:
         errors.extend(validate_repository_manifest())
+        manifest = load_repository_manifest()
+        if manifest is not None:
+            errors.extend(validate_calvin_mirror(manifest))
         errors.extend(validate_themes())
     return errors
 

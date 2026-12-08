@@ -73,12 +73,38 @@ def _existing_catalog_flags() -> dict[str, bool]:
     }
 
 
+def _existing_releases() -> dict[str, list]:
+    """Keep the catalog's releases list across rebuilds (it is not in plugin.json)."""
+    path = REPO_ROOT / "plugins.json"
+    if not path.exists():
+        return {}
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except (json.JSONDecodeError, OSError):
+        return {}
+    return {
+        entry["id"]: entry["releases"]
+        for entry in data.get("plugins", [])
+        if isinstance(entry, dict)
+        and entry.get("id")
+        and isinstance(entry.get("releases"), list)
+    }
+
+
+def _calvin_requirement(manifest: dict) -> str | None:
+    requirements = manifest.get("requirements")
+    if not isinstance(requirements, dict):
+        return None
+    return requirements.get("calvin")
+
+
 def rebuild_manifest():
     """Rebuild the plugins.json manifest file."""
     plugins = []
     themes = []
     errors = []
     catalog_flags = _existing_catalog_flags()
+    releases = _existing_releases()
 
     # Scan repository for plugins and themes
     for item in REPO_ROOT.iterdir():
@@ -110,8 +136,13 @@ def rebuild_manifest():
                     "version": manifest.get("version", "1.0.0"),
                     "type": manifest.get("type", "service"),
                 }
+                requirement = _calvin_requirement(manifest)
+                if requirement is not None:
+                    entry["calvin"] = requirement
                 if catalog_flags.get(manifest["id"]) is False:
                     entry["catalog"] = False
+                if releases.get(manifest["id"]):
+                    entry["releases"] = releases[manifest["id"]]
                 plugins.append(entry)
             except Exception as e:
                 errors.append(f"Plugin {item.name}: {e}")

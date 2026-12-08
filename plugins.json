@@ -31,7 +31,14 @@
       "path": "mealie",
       "description": "This week's meal plan from your Mealie server.",
       "version": "2.1.0",
-      "type": "service"
+      "type": "service",
+      "releases": [
+        {
+          "version": "2.1.0",
+          "calvin": ">=0.1.0-rc.1",
+          "ref": "mealie-v2.1.0"
+        }
+      ]
     },
     {
       "id": "nasa_apod",
