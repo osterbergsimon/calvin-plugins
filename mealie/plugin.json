@@ -2,7 +2,7 @@
   "api_version": 1,
   "id": "mealie",
   "name": "Mealie",
-  "version": "2.2.0",
+  "version": "2.2.1",
   "type": "service",
   "description": "This week's meal plan from your Mealie server.",
   "author": "Calvin Team",

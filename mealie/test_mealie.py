@@ -5,6 +5,7 @@ Needs a calvin checkout for the `app.*` imports (see AGENTS.md):
         <calvin>/backend/.venv/bin/python -m pytest <this repo>/mealie
 """
 
+import hashlib
 import importlib.util
 import types
 from datetime import datetime, timedelta
@@ -69,7 +70,7 @@ class TestContractShape:
         md = MealieServicePlugin.metadata
         assert isinstance(md, PluginMetadata)
         assert md.type_id == "mealie"
-        assert md.instance_identity == ["mealie_url"]
+        assert md.instance_identity == ["mealie_url", "layout"]
         assert md.default_display_schema()["kind"] == "card-grid"
         required = {
             key
@@ -110,6 +111,35 @@ class TestConfig:
         await instance.configure({"mealie_url": "", "api_token": ""})
         with pytest.raises(ValueError):
             await instance.initialize()
+
+
+class TestInstanceIdentity:
+    """One server can carry a Week and a Tonight-first instance; ids stay put."""
+
+    URL = "http://mealie.local:9000"
+
+    def test_two_layouts_on_one_server_are_two_instances(self):
+        week = MealieServicePlugin.instance_id_for({"mealie_url": self.URL, "layout": "week"})
+        tonight = MealieServicePlugin.instance_id_for({"mealie_url": self.URL, "layout": "tonight"})
+        assert week != tonight
+
+    def test_same_server_and_layout_update_the_one_instance(self):
+        config = {"mealie_url": self.URL, "layout": "tonight", "api_token": "a"}
+        edited = {**config, "api_token": "b", "days_ahead": 3}
+        assert MealieServicePlugin.instance_id_for(config) == (
+            MealieServicePlugin.instance_id_for(edited)
+        )
+
+    def test_a_saved_week_instance_keeps_its_id(self):
+        # Mealie 2.2.0 identified an instance by its server alone. A saved
+        # instance has no layout key yet, so it is Week and must keep that id.
+        legacy = "mealie-" + hashlib.md5(
+            self.URL.encode(), usedforsecurity=False
+        ).hexdigest()[:8]
+        assert MealieServicePlugin.instance_id_for({"mealie_url": self.URL}) == legacy
+        assert (
+            MealieServicePlugin.instance_id_for({"mealie_url": self.URL, "layout": "week"}) == legacy
+        )
 
 
 class TestFetchShaping:

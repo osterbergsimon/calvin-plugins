@@ -8,6 +8,7 @@ hooks — the host discovers this class and derives everything else from
 `metadata`.
 """
 
+import hashlib
 import re
 from datetime import date, datetime, timedelta
 from typing import Any
@@ -209,8 +210,10 @@ class MealieServicePlugin(ServicePlugin):
         icon="mdi:silverware-fork-knife",
         default_instance_name="Mealie",
         instance_label="Mealie server",
-        # Same Mealie server -> same instance
-        instance_identity=["mealie_url"],
+        # The server and the layout tell instances apart: Week and Tonight
+        # first on one server are two, and the same pair updates one.
+        # instance_id_for keeps a saved Week instance's earlier id.
+        instance_identity=["mealie_url", "layout"],
         instance_config_schema={
             "layout": {
                 "type": "string",
@@ -360,6 +363,24 @@ class MealieServicePlugin(ServicePlugin):
             },
         },
     )
+
+    @classmethod
+    def instance_id_for(cls, config: dict[str, Any]) -> str | None:
+        """Identify an instance by its server and its layout.
+
+        Week was every instance's layout before this setting existed, and
+        Mealie 2.2.0 identified an instance by its server alone. Hashing the
+        default layout in would give a saved Week instance a new id, so Week
+        keeps that server-only identity and every other layout is appended.
+        """
+        normalized = cls.normalize_config(config)
+        url = str(normalized.get("mealie_url") or "")
+        if not url:
+            return None
+        layout = str(normalized.get("layout") or "week")
+        identity = url if layout == "week" else f"{url}|{layout}"
+        digest = hashlib.md5(identity.encode(), usedforsecurity=False).hexdigest()[:8]
+        return f"{cls.metadata.type_id}-{digest}"
 
     def __init__(self, plugin_id: str, name: str, enabled: bool = True):
         super().__init__(plugin_id, name, enabled)
