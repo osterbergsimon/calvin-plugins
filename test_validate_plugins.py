@@ -852,3 +852,50 @@ def test_plugin_without_secret_is_untouched(tmp_path):
     errors = _validate_schema_fields(tmp_path, _address_field("address"))
 
     assert errors == []
+
+
+_VARIANTS = """instance_config_schema={
+            "layout": {"type": "string", "label": "Layout", "ui": {"component": "select",
+                "options": [{"value": "one", "label": "One"}]}},
+        },
+        display_schema={
+            "variant_key": "layout",
+            "default_variant": "one",
+            "variants": {"one": {"kind": "status"}},
+        },"""
+
+
+def _variant_plugin(tmp_path, old="", new=""):
+    start = VALID_PLUGIN_PY.index("instance_config_schema={}")
+    end = VALID_PLUGIN_PY.index("    )\n\n    async def fetch")
+    source = VALID_PLUGIN_PY[:start] + _VARIANTS.replace(old, new) + "\n" + VALID_PLUGIN_PY[end:]
+    plugin_dir = tmp_path / "demo-plugin"
+    write_valid_plugin(plugin_dir, source)
+    return _mod.validate_plugins([plugin_dir])
+
+
+def test_validator_accepts_display_variants(tmp_path):
+    assert _variant_plugin(tmp_path) == []
+
+
+@pytest.mark.parametrize(
+    ("old", "new", "expected"),
+    [
+        ('"variant_key": "layout"', '"variant_key": "other"', "variant_key must name"),
+        ('"default_variant": "one"', '"default_variant": "two"', "default_variant must name"),
+        ('{"kind": "status"}', '{"type": "api"}', "variants.one must declare a kind"),
+        ('{"kind": "status"}', '{"kind": "carousel"}', "variants.one.kind must be one of"),
+        (
+            '{"kind": "status"}',
+            '{"kind": "status", "panel_variant": "huge"}',
+            "variants.one.panel_variant must be one of",
+        ),
+        ('{"value": "one"', '{"value": "two"', "option 'two' names no variant"),
+        ('"default_variant": "one",', '"default_variant": "one", "kind": "status",', "exactly"),
+        ('"variants": {"one": {"kind": "status"}}', '"variants": {}', "at least one variant"),
+    ],
+)
+def test_validator_rejects_broken_display_variants(tmp_path, old, new, expected):
+    errors = _variant_plugin(tmp_path, old, new)
+
+    assert any(expected in error for error in errors), errors

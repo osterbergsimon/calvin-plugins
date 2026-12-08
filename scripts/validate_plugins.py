@@ -169,6 +169,23 @@ _THEME_FUNC_RE = re.compile(
 )
 # Keys from the retired pre-1.0 display contract; their presence fails validation.
 LEGACY_DISPLAY_KEYS = frozenset({"type", "api_endpoint", "render_template", "component", "data_schema"})
+# Mirrors the host's SUPPORTED_DISPLAY_KINDS and DISPLAY_PANEL_VARIANTS
+# (calvin backend/app/plugins/definitions.py).
+SUPPORTED_DISPLAY_KINDS = frozenset(
+    {
+        "card-grid",
+        "iframe",
+        "image-with-caption",
+        "item-list",
+        "metric-dashboard",
+        "spotlight",
+        "status",
+        "switch-grid",
+        "weather-forecast",
+        "web-component",
+    }
+)
+DISPLAY_PANEL_VARIANTS = frozenset({"default", "dense", "media", "iframe"})
 # Family protocol base class -> plugin type
 FAMILY_BASES = {
     "CalendarPlugin": "calendar",
@@ -510,11 +527,62 @@ def validate_display(record: MetadataRecord, schema_name: str, schema: ast.Dict 
     if schema is None:
         return
     keys = {literal_string(k) for k in schema.keys}
+    if schema_name == "display_schema" and "variants" in keys:
+        validate_display_variants(record, schema, keys)
+        return
     legacy = sorted(k for k in keys if k in LEGACY_DISPLAY_KEYS)
     if legacy:
         record.errors.append(f"{schema_name} uses retired pre-1.0 keys: {', '.join(legacy)}")
     if "kind" not in keys:
         record.errors.append(f"{schema_name} must declare a kind")
+
+
+def validate_variant_values(record: MetadataRecord, name: str, schema: ast.Dict) -> None:
+    """The host refuses to load a variant with a kind or panel_variant it lacks."""
+    for key, supported in (
+        ("kind", SUPPORTED_DISPLAY_KINDS),
+        ("panel_variant", DISPLAY_PANEL_VARIANTS),
+    ):
+        node = dict_value(schema, key)
+        if node is not None and literal_string(node) not in supported:
+            allowed = ", ".join(sorted(supported))
+            record.errors.append(f"{name}.{key} must be one of: {allowed}")
+
+
+def validate_display_variants(record: MetadataRecord, schema: ast.Dict, keys: set) -> None:
+    """Mirrors the host's rules for named display variants (PLUGIN_INTERFACE.md)."""
+    if keys != {"variant_key", "default_variant", "variants"}:
+        record.errors.append(
+            "display_schema with variants has exactly variant_key, default_variant and variants"
+        )
+    variants = dict_value(schema, "variants")
+    if not isinstance(variants, ast.Dict) or not variants.keys:
+        record.errors.append("display_schema.variants must declare at least one variant")
+        return
+    names = [literal_string(k) for k in variants.keys]
+    for name, node in zip(names, variants.values):
+        if not name or not isinstance(node, ast.Dict):
+            record.errors.append("display_schema.variants entries must be named schema objects")
+            continue
+        validate_display(record, f"display_schema.variants.{name}", node)
+        validate_variant_values(record, f"display_schema.variants.{name}", node)
+    if literal_string(dict_value(schema, "default_variant")) not in names:
+        record.errors.append("display_schema.default_variant must name one of the variants")
+
+    key = literal_string(dict_value(schema, "variant_key"))
+    fields = record.instance_config_schema
+    field = dict_value(fields, key) if key and fields is not None else None
+    if not isinstance(field, ast.Dict):
+        record.errors.append("display_schema.variant_key must name an instance_config_schema field")
+        return
+    options = _ui_value(field, "options") or dict_value(field, "options")
+    if isinstance(options, ast.List):
+        for option in options.elts:
+            value = literal_string(
+                dict_value(option, "value") if isinstance(option, ast.Dict) else option
+            )
+            if value not in names:
+                record.errors.append(f"display_schema.variant_key option {value!r} names no variant")
 
 
 def validate_browser_origins(record: MetadataRecord) -> None:

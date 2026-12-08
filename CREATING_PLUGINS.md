@@ -214,6 +214,8 @@ themes; custom properties inherit into shadow DOM. See
 - `dependencies.packages` — pip requirement strings, installed into the
   host's venv at plugin install (a failed install rolls the plugin back).
   This is the only dependency mechanism.
+- `requirements.calvin` (for example `">=0.1.0-rc.4"`) — the oldest Calvin
+  the plugin works on. It is a declaration for people: Calvin does not check it.
 - `id` must equal `metadata.type_id`; `type` must match the family base
   class. `scripts/validate_plugins.py` checks both.
 - Retired keys (rejected): `format_version`, `protocol_version`,
@@ -231,11 +233,15 @@ themes; custom properties inherit into shadow DOM. See
 - **`fetch()` returns data, not markup.** Shape your payload for the display
   schema (see `mealie._shape_for_display` for the pattern) and let the
   renderer draw it.
-- **Copy is interface.** Error strings in payloads (`{"error": "..."}`)
-  are for the wall — write direction ("Authentication failed — check the
-  API token"), not stack traces. The `card-grid` renderer draws only its
-  cards, so give an error (and an empty result) a card of its own, as mealie
-  does.
+- **Copy is interface.** Write error strings in payloads (`{"error": "..."}`)
+  as direction ("Authentication failed — check the API token"), not stack
+  traces. A `card-grid` or `spotlight` schema with `error_path` words the
+  failure itself on the wall (`error_text`) and never draws your message; see
+  mealie. Without `error_path`, give an error a card of its own.
+- **Layouts are display variants.** To let each instance choose how it is
+  drawn, declare `variant_key`, `default_variant` and `variants` in
+  `display_schema` and shape `fetch()` for the saved setting (mealie's
+  `layout`; Calvin's PLUGIN_INTERFACE.md, "Display variants").
 
 ## Testing
 
