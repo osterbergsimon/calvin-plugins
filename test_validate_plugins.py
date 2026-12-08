@@ -852,3 +852,154 @@ def test_plugin_without_secret_is_untouched(tmp_path):
     errors = _validate_schema_fields(tmp_path, _address_field("address"))
 
     assert errors == []
+
+
+# --- requirements.calvin and the plugins.json mirror ---------------------------------
+
+
+@pytest.mark.parametrize(
+    "requirement",
+    [">=0.1.0-rc.4", ">=0.2.0, <0.4.0", ">= 0.1.0", ">=0.1.0-rc.4, <0.1.0"],
+)
+def test_validator_accepts_calvin_requirements(tmp_path, requirement):
+    plugin_dir = tmp_path / "demo-plugin"
+    write_valid_plugin(plugin_dir)
+    _set_manifest(plugin_dir, requirements={"calvin": requirement})
+
+    assert _mod.validate_plugins([plugin_dir]) == []
+
+
+@pytest.mark.parametrize(
+    "requirement",
+    [
+        "==0.1.0-rc.4",
+        "~=0.1.0",
+        "^0.1.0",
+        "0.1.0",
+        ">=0.1.0, <",
+        ">=0.1.0 <0.2.0",
+        ">=not-a-version",
+        ">=0.1.0-",
+        "",
+        123,
+    ],
+)
+def test_validator_rejects_bad_calvin_requirements(tmp_path, requirement):
+    plugin_dir = tmp_path / "demo-plugin"
+    write_valid_plugin(plugin_dir)
+    _set_manifest(plugin_dir, requirements={"calvin": requirement})
+
+    errors = _mod.validate_plugins([plugin_dir])
+
+    assert any(
+        "requirements.calvin" in error and "not a valid requirement" in error
+        for error in errors
+    )
+
+
+_MISSING = object()
+
+
+def _fake_repository(
+    tmp_path: Path,
+    *,
+    requirement: str | None = None,
+    mirrored: object = _MISSING,
+    releases: object = _MISSING,
+) -> dict:
+    plugin_dir = tmp_path / "demo-plugin"
+    write_valid_plugin(plugin_dir)
+    if requirement is not None:
+        _set_manifest(plugin_dir, requirements={"calvin": requirement})
+    entry: dict = {"id": "demo_plugin", "path": "demo-plugin"}
+    if mirrored is not _MISSING:
+        entry["calvin"] = mirrored
+    if releases is not _MISSING:
+        entry["releases"] = releases
+    (tmp_path / "plugins.json").write_text(
+        json.dumps({"version": "1.0.0", "plugins": [entry]}), encoding="utf-8"
+    )
+    return entry
+
+
+def test_calvin_mirror_accepts_matching_value(tmp_path, monkeypatch):
+    monkeypatch.setattr(_mod, "REPO_ROOT", tmp_path)
+    _fake_repository(tmp_path, requirement=">=0.1.0-rc.4", mirrored=">=0.1.0-rc.4")
+
+    manifest = _mod.load_repository_manifest()
+
+    assert _mod.validate_calvin_mirror(manifest) == []
+    assert _mod.validate_plugins() == []
+
+
+def test_calvin_mirror_rejects_missing_mirror(tmp_path, monkeypatch):
+    monkeypatch.setattr(_mod, "REPO_ROOT", tmp_path)
+    _fake_repository(tmp_path, requirement=">=0.1.0-rc.4")
+
+    manifest = _mod.load_repository_manifest()
+
+    errors = _mod.validate_calvin_mirror(manifest)
+    assert any("missing the calvin mirror" in error for error in errors)
+    assert any("missing the calvin mirror" in error for error in _mod.validate_plugins())
+
+
+def test_calvin_mirror_rejects_mismatch(tmp_path, monkeypatch):
+    monkeypatch.setattr(_mod, "REPO_ROOT", tmp_path)
+    _fake_repository(tmp_path, requirement=">=0.1.0-rc.4", mirrored=">=0.2.0")
+
+    errors = _mod.validate_calvin_mirror(_mod.load_repository_manifest())
+
+    assert any("does not match" in error for error in errors)
+
+
+def test_calvin_mirror_rejects_stale_value(tmp_path, monkeypatch):
+    monkeypatch.setattr(_mod, "REPO_ROOT", tmp_path)
+    _fake_repository(tmp_path, mirrored=">=0.1.0-rc.4")
+
+    errors = _mod.validate_calvin_mirror(_mod.load_repository_manifest())
+
+    assert any("has no matching requirements.calvin" in error for error in errors)
+
+
+def test_repository_manifest_accepts_releases(tmp_path, monkeypatch):
+    monkeypatch.setattr(_mod, "REPO_ROOT", tmp_path)
+    _fake_repository(
+        tmp_path,
+        releases=[
+            {"version": "2.1.0", "calvin": ">=0.1.0-rc.1", "ref": "mealie-v2.1.0"}
+        ],
+    )
+
+    assert _mod.validate_repository_manifest() == []
+
+
+@pytest.mark.parametrize(
+    ("releases", "expected"),
+    [
+        ([{"version": "2.1.0", "ref": "mealie-v2.1.0"}], []),
+        ([{"version": "2.1.0", "calvin": "==2", "ref": "mealie-v2.1.0"}], "not a valid requirement"),
+        ([{"version": "2.1.0", "calvin": ">=0.1.0"}], "must name its catalog tag in ref"),
+        ([{"version": "nope", "ref": "mealie-v2.1.0"}], "version must be a version string"),
+        (["mealie-v2.1.0"], "must be an object"),
+        ({"version": "2.1.0"}, "releases must be a list"),
+    ],
+)
+def test_repository_manifest_rejects_bad_releases(tmp_path, monkeypatch, releases, expected):
+    monkeypatch.setattr(_mod, "REPO_ROOT", tmp_path)
+    _fake_repository(tmp_path, releases=releases)
+
+    errors = _mod.validate_repository_manifest()
+
+    if expected:
+        assert any(expected in error for error in errors)
+    else:
+        assert errors == []
+
+
+def test_repository_manifest_rejects_bad_calvin_value(tmp_path, monkeypatch):
+    monkeypatch.setattr(_mod, "REPO_ROOT", tmp_path)
+    _fake_repository(tmp_path, mirrored="~=1.0")
+
+    errors = _mod.validate_repository_manifest()
+
+    assert any("calvin '~=1.0' is not a valid requirement" in error for error in errors)
